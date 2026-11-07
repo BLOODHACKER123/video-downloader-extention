@@ -287,32 +287,67 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  if (message.action === "CANCEL_DOWNLOAD") {
-    (async () => {
-      const ids = await getTrackedIds();
+ 
+if (message.action === "CANCEL_DOWNLOAD" ||
+    message.action === "PAUSE_DOWNLOAD" ||
+    message.action === "RESUME_DOWNLOAD") {
+  (async () => {
+    const ids = await getTrackedIds();
 
-      if (!ids.includes(message.id)) {
-        throw new Error("This download is not managed by the extension.");
+    if (!ids.includes(message.id)) {
+      throw new Error(
+        "This download is not managed by the extension."
+      );
+    }
+
+    const results = await chrome.downloads.search({
+      id: message.id
+    });
+
+    const item = results[0];
+
+    if (!item) {
+      throw new Error("Download not found.");
+    }
+
+    if (message.action === "CANCEL_DOWNLOAD") {
+      if (item.state !== "in_progress") {
+        throw new Error("Only active downloads can be cancelled.");
       }
 
       await chrome.downloads.cancel(message.id);
+    }
 
-      sendResponse({ ok: true });
-      await refreshPopup();
-    })().catch(error => {
-      sendResponse({
-        ok: false,
-        error: error.message || "Could not cancel download."
-      });
+    if (message.action === "PAUSE_DOWNLOAD") {
+      if (item.state !== "in_progress" || item.paused) {
+        throw new Error("This download cannot be paused right now.");
+      }
+
+      await chrome.downloads.pause(message.id);
+    }
+
+    if (message.action === "RESUME_DOWNLOAD") {
+      if (item.state !== "in_progress" || !item.paused) {
+        throw new Error("This download cannot be resumed right now.");
+      }
+
+      await chrome.downloads.resume(message.id);
+    }
+
+    sendResponse({ ok: true });
+    await refreshPopup();
+  })().catch(error => {
+    sendResponse({
+      ok: false,
+      error: error.message || "The download action failed."
     });
+  });
 
-    return true;
-  }
+  return true;
+}
 
-  if (
-    message.action === "OPEN_DOWNLOAD" ||
-    message.action === "SHOW_DOWNLOAD"
-  ) {
+
+  if (message.action === "OPEN_DOWNLOAD" ||message.action === "SHOW_DOWNLOAD") {
     (async () => {
       const ids = await getTrackedIds();
 

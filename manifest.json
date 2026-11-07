@@ -5,12 +5,14 @@
   "version": "0.3.0",
   "description": "Detect supported videos and manage downloads.",
   "permissions": [
-    "activeTab",
-    "scripting",
-    "downloads",
-    "storage",
-    "offscreen"
-  ],
+  "activeTab",
+  "scripting",
+  "downloads",
+  "downloads.open",
+  "storage",
+  "offscreen"
+],
+  
   "optional_host_permissions": [
     "http://*/*",
     "https://*/*"

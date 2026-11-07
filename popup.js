@@ -424,6 +424,30 @@ function createDownloadCard(item) {
   actions.className = "download-actions";
 
   if (item.state === "in_progress") {
+
+    
+      if (item.paused) {
+        actions.appendChild(
+          createButton("Resume", "download-action", async () => {
+            await performDownloadAction(
+              item.id,
+              "RESUME_DOWNLOAD",
+              "Resuming download..."
+            );
+          })
+        );
+      } else {
+        actions.appendChild(
+          createButton("Pause", "download-action", async () => {
+            await performDownloadAction(
+              item.id,
+              "PAUSE_DOWNLOAD",
+              "Pausing download..."
+            );
+          })
+        );
+      }
+
     actions.appendChild(
       createButton("Cancel", "download-action", async () => {
         await performDownloadAction(
