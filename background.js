@@ -80,6 +80,17 @@ function getSuggestedFilename(url) {
   }
 }
 
+function isWebpageUrl(url) {
+  try {
+    const pathname = new URL(url).pathname.toLowerCase();
+
+    return pathname.endsWith(".htm") ||
+           pathname.endsWith(".html");
+  } catch {
+    return false;
+  }
+}
+
 async function saveRetryInfo(id, url, filename = "") {
   const stored = await chrome.storage.local.get(DOWNLOAD_RETRY_KEY);
 
@@ -412,6 +423,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         );
       }
 
+      if (isWebpageUrl(mediaUrl.href)) {
+  throw new Error(
+    "This is a webpage, not a direct video file. HTML downloads are not supported."
+  );
+}
+
       if (/\.(m3u8|mpd)$/i.test(mediaUrl.pathname)) {
         throw new Error(
           "Streaming manifests cannot be downloaded as direct video files."
@@ -487,11 +504,11 @@ if (message.action === "CANCEL_DOWNLOAD" ||
       await chrome.downloads.cancel(message.id);
     }
 
-    if (message.action === "RETRY_DOWNLOAD") {
-     
+
+
+if (message.action === "RETRY_DOWNLOAD") {
   const stored = await chrome.storage.local.get(DOWNLOAD_RETRY_KEY);
   const retryInfo = stored[DOWNLOAD_RETRY_KEY] || {};
-
   const info = retryInfo[message.id];
 
   if (item.state !== "interrupted") {
@@ -502,73 +519,54 @@ if (message.action === "CANCEL_DOWNLOAD" ||
     throw new Error("Original download information not found.");
   }
 
-  // Recover the filename from Chrome's original download record.
-  const originalFilename = item.filename
-    ? item.filename.split(/[\\/]/).pop()
-    : "";
-
-  const filename =
-    originalFilename ||
-    info.filename ||
-    getSuggestedFilename(info.url);
-
-  // Start a new download.
-  const newId = await chrome.downloads.download({
-    url: info.url,
-    filename,
-    saveAs: true
-  });
-
-  await saveTrackedId(newId);
-
-  await saveRetryInfo(
-    newId,
-    info.url,
-    filename
-  );
-
+  // HLS downloads must be rebuilt from the original playlist.
   if (info.type === "hls") {
-      const mediaUrl = new URL(info.url);
-      const pageUrl = new URL(info.pageUrl);
+    const mediaUrl = new URL(info.url);
+    const pageUrl = new URL(info.pageUrl);
 
-      if (
-        !["http:", "https:"].includes(mediaUrl.protocol) ||
-        !["http:", "https:"].includes(pageUrl.protocol)
-      ) {
-        throw new Error("Invalid HLS retry URL.");
-      }
+    if (
+      !["http:", "https:"].includes(mediaUrl.protocol) ||
+      !["http:", "https:"].includes(pageUrl.protocol)
+    ) {
+      throw new Error("Invalid HLS retry URL.");
+    }
 
-      if (
-        isYouTubeHost(mediaUrl.hostname) ||
-        isYouTubeHost(pageUrl.hostname)
-      ) {
-        throw new Error("YouTube downloads are not supported.");
-      }
+    if (
+      isYouTubeHost(mediaUrl.hostname) ||
+      isYouTubeHost(pageUrl.hostname)
+    ) {
+      throw new Error("YouTube downloads are not supported.");
+    }
 
-      if (!/\.m3u8$/i.test(mediaUrl.pathname)) {
-        throw new Error("The original resource is not an HLS playlist.");
-      }
+    if (!/\.m3u8$/i.test(mediaUrl.pathname)) {
+      throw new Error("The original resource is not an HLS playlist.");
+    }
 
-      const permission = {
-        origins: [`${mediaUrl.origin}/*`]
-      };
+    const permission = {
+      origins: [`${mediaUrl.origin}/*`]
+    };
 
-      if (!await chrome.permissions.contains(permission)) {
-        throw new Error("Permission for this media origin is required.");
-      }
+    if (!await chrome.permissions.contains(permission)) {
+      throw new Error("Permission for this media origin is required.");
+    }
 
-      await ensureOffscreenDocument();
+    await ensureOffscreenDocument();
 
-      const result = await chrome.runtime.sendMessage({
-        action: "PROCESS_HLS",
-        url: mediaUrl.href
-      });
+    const result = await chrome.runtime.sendMessage({
+      action: "PROCESS_HLS",
+      url: mediaUrl.href
+    });
 
-      if (!result?.ok) {
-        throw new Error(result?.error || "Could not process HLS playlist.");
-      }
+    if (!result?.ok || !result.blobUrl) {
+      throw new Error(
+        result?.error || "Could not rebuild the HLS download."
+      );
+    }
 
-      const newId = await chrome.downloads.download({
+    let newId;
+
+    try {
+      newId = await chrome.downloads.download({
         url: result.blobUrl,
         filename: info.filename || result.filename || "video-stream.ts",
         saveAs: true
@@ -576,7 +574,10 @@ if (message.action === "CANCEL_DOWNLOAD" ||
 
       await saveTrackedId(newId);
 
-      const updatedStored = await chrome.storage.local.get(DOWNLOAD_RETRY_KEY);
+      const updatedStored = await chrome.storage.local.get(
+        DOWNLOAD_RETRY_KEY
+      );
+
       const updatedRetryInfo = updatedStored[DOWNLOAD_RETRY_KEY] || {};
 
       updatedRetryInfo[newId] = {
@@ -587,18 +588,47 @@ if (message.action === "CANCEL_DOWNLOAD" ||
         [DOWNLOAD_RETRY_KEY]: updatedRetryInfo
       });
 
-      // Release the newly generated Blob URL after Chrome has had time to consume it.
+      sendResponse({
+        ok: true,
+        downloadId: newId
+      });
+
+      await refreshPopup();
+
+    } finally {
       setTimeout(() => {
         chrome.runtime.sendMessage({
           action: "RELEASE_HLS_BLOB",
           blobUrl: result.blobUrl
         }).catch(() => {});
       }, 120000);
-
-      return;
     }
 
+    return;
+  }
+
+  // Normal direct-video retry.
+  const originalFilename = item.filename
+    ? item.filename.split(/[\\/]/).pop()
+    : "";
+
+  const filename =
+    originalFilename ||
+    info.filename ||
+    getSuggestedFilename(info.url);
+
+  const newId = await chrome.downloads.download({
+    url: info.url,
+    filename,
+    saveAs: true
+  });
+
+  await saveTrackedId(newId);
+
+  await saveRetryInfo(newId, info.url, filename);
 }
+
+
 
     if (message.action === "PAUSE_DOWNLOAD") {
       if (item.state !== "in_progress" || item.paused) {
