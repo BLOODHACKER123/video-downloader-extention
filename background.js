@@ -1,5 +1,6 @@
 
 const DOWNLOAD_IDS_KEY = "videoDownloaderDownloadIds";
+const DOWNLOAD_RETRY_KEY = "videoDownloaderRetryInfo";
 
 function isYouTubeHost(hostname) {
   const host = hostname.toLowerCase();
@@ -53,6 +54,47 @@ async function saveTrackedId(id) {
   }
 }
 
+function getSuggestedFilename(url) {
+  try {
+    const pathname = new URL(url).pathname;
+    const encodedName = pathname.split("/").pop() || "video";
+
+    let filename;
+
+    try {
+      filename = decodeURIComponent(encodedName);
+    } catch {
+      filename = encodedName;
+    }
+
+    // Prevent directory paths and invalid control characters.
+    filename = filename
+      .split(/[\\/]/)
+      .pop()
+      .replace(/[\x00-\x1f]/g, "")
+      .trim();
+
+    return filename || "video";
+  } catch {
+    return "video";
+  }
+}
+
+async function saveRetryInfo(id, url, filename = "") {
+  const stored = await chrome.storage.local.get(DOWNLOAD_RETRY_KEY);
+
+  const retryInfo = stored[DOWNLOAD_RETRY_KEY] || {};
+
+  retryInfo[id] = {
+    url,
+    filename
+  };
+
+  await chrome.storage.local.set({
+    [DOWNLOAD_RETRY_KEY]: retryInfo
+  });
+}
+
 function summarizeDownload(item) {
   const total = item.totalBytes ?? -1;
   const received = item.bytesReceived ?? 0;
@@ -82,6 +124,63 @@ function summarizeDownload(item) {
     mime: item.mime || "",
     danger: item.danger || "safe"
   };
+}
+
+async function reconcileTrackedDownloads() {
+  try {
+    const ids = await getTrackedIds();
+
+    if (ids.length === 0) {
+      return;
+    }
+
+    // Ask Chrome for its actual download records.
+    const chromeDownloads = await chrome.downloads.search({});
+
+    const existingIds = new Set(
+      chromeDownloads.map(item => item.id)
+    );
+
+    // Keep only downloads that still exist in Chrome history.
+    const validIds = ids.filter(id => existingIds.has(id));
+
+    // Remove duplicate IDs too.
+    const uniqueValidIds = [...new Set(validIds)];
+
+    if (uniqueValidIds.length !== ids.length) {
+      await chrome.storage.local.set({
+        [DOWNLOAD_IDS_KEY]: uniqueValidIds
+      });
+    }
+
+    // Remove retry metadata belonging to deleted downloads.
+    const stored = await chrome.storage.local.get(DOWNLOAD_RETRY_KEY);
+    const retryInfo = stored[DOWNLOAD_RETRY_KEY] || {};
+
+    let changed = false;
+
+    for (const id of Object.keys(retryInfo)) {
+      if (!existingIds.has(Number(id))) {
+        delete retryInfo[id];
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      await chrome.storage.local.set({
+        [DOWNLOAD_RETRY_KEY]: retryInfo
+      });
+    }
+
+    console.log(
+      `Download recovery complete. ${uniqueValidIds.length} tracked downloads found.`
+    );
+
+    await refreshPopup();
+
+  } catch (error) {
+    console.error("Download recovery failed:", error);
+  }
 }
 
 async function getTrackedDownloads() {
@@ -115,10 +214,46 @@ async function refreshPopup() {
   }
 }
 
+// Recover tracked downloads when Chrome starts.
+chrome.runtime.onStartup.addListener(() => {
+  reconcileTrackedDownloads();
+});
+
+// Also reconcile after installation or extension updates.
+chrome.runtime.onInstalled.addListener(() => {
+  reconcileTrackedDownloads();
+});
+
 chrome.downloads.onChanged.addListener(() => {
   // Chrome provides the changed fields in the event.
   // Re-query the record so the popup receives a complete snapshot.
   refreshPopup();
+});
+
+chrome.downloads.onErased.addListener(async (downloadId) => {
+  try {
+    const ids = await getTrackedIds();
+
+    const updatedIds = ids.filter(id => id !== downloadId);
+
+    await chrome.storage.local.set({
+      [DOWNLOAD_IDS_KEY]: updatedIds
+    });
+
+    const stored = await chrome.storage.local.get(DOWNLOAD_RETRY_KEY);
+    const retryInfo = stored[DOWNLOAD_RETRY_KEY] || {};
+
+    delete retryInfo[downloadId];
+
+    await chrome.storage.local.set({
+      [DOWNLOAD_RETRY_KEY]: retryInfo
+    });
+
+    await refreshPopup();
+
+  } catch (error) {
+    console.error("Could not clean erased download:", error);
+  }
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -192,13 +327,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         blobUrl = result.blobUrl;
 
+        const filename = result.filename || "video-stream.ts";
+
         const id = await chrome.downloads.download({
           url: blobUrl,
-          filename: result.filename || "video-stream.ts",
+          filename,
           saveAs: true
         });
 
         await saveTrackedId(id);
+
+        // Store the original playlist information, not the temporary Blob URL.
+        await saveRetryInfo(id, mediaUrl.href, filename);
+
+        const stored = await chrome.storage.local.get(DOWNLOAD_RETRY_KEY);
+        const retryInfo = stored[DOWNLOAD_RETRY_KEY] || {};
+
+        retryInfo[id] = {
+          url: mediaUrl.href,
+          filename,
+          pageUrl: pageUrl.href,
+          type: "hls"
+        };
+
+        await chrome.storage.local.set({
+          [DOWNLOAD_RETRY_KEY]: retryInfo
+        });
 
         sendResponse({
           ok: true,
@@ -271,6 +425,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       await saveTrackedId(id);
 
+      await saveRetryInfo(
+        id,
+        mediaUrl.href,
+        getSuggestedFilename(mediaUrl.href)
+      );
+
+      async function getRetryInfo(id) {
+        const stored = await chrome.storage.local.get(DOWNLOAD_RETRY_KEY);
+        const retryInfo = stored[DOWNLOAD_RETRY_KEY] || {};
+
+        return retryInfo[id] || null;
+      }
+
       sendResponse({
         ok: true,
         downloadId: id
@@ -290,7 +457,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
  
 if (message.action === "CANCEL_DOWNLOAD" ||
     message.action === "PAUSE_DOWNLOAD" ||
-    message.action === "RESUME_DOWNLOAD") {
+    message.action === "RESUME_DOWNLOAD" ||
+    message.action === "RETRY_DOWNLOAD") {
   (async () => {
     const ids = await getTrackedIds();
 
@@ -311,12 +479,126 @@ if (message.action === "CANCEL_DOWNLOAD" ||
     }
 
     if (message.action === "CANCEL_DOWNLOAD") {
+      
       if (item.state !== "in_progress") {
         throw new Error("Only active downloads can be cancelled.");
       }
 
       await chrome.downloads.cancel(message.id);
     }
+
+    if (message.action === "RETRY_DOWNLOAD") {
+     
+  const stored = await chrome.storage.local.get(DOWNLOAD_RETRY_KEY);
+  const retryInfo = stored[DOWNLOAD_RETRY_KEY] || {};
+
+  const info = retryInfo[message.id];
+
+  if (item.state !== "interrupted") {
+    throw new Error("Only interrupted downloads can be retried.");
+  }
+
+  if (!info || !info.url) {
+    throw new Error("Original download information not found.");
+  }
+
+  // Recover the filename from Chrome's original download record.
+  const originalFilename = item.filename
+    ? item.filename.split(/[\\/]/).pop()
+    : "";
+
+  const filename =
+    originalFilename ||
+    info.filename ||
+    getSuggestedFilename(info.url);
+
+  // Start a new download.
+  const newId = await chrome.downloads.download({
+    url: info.url,
+    filename,
+    saveAs: true
+  });
+
+  await saveTrackedId(newId);
+
+  await saveRetryInfo(
+    newId,
+    info.url,
+    filename
+  );
+
+  if (info.type === "hls") {
+      const mediaUrl = new URL(info.url);
+      const pageUrl = new URL(info.pageUrl);
+
+      if (
+        !["http:", "https:"].includes(mediaUrl.protocol) ||
+        !["http:", "https:"].includes(pageUrl.protocol)
+      ) {
+        throw new Error("Invalid HLS retry URL.");
+      }
+
+      if (
+        isYouTubeHost(mediaUrl.hostname) ||
+        isYouTubeHost(pageUrl.hostname)
+      ) {
+        throw new Error("YouTube downloads are not supported.");
+      }
+
+      if (!/\.m3u8$/i.test(mediaUrl.pathname)) {
+        throw new Error("The original resource is not an HLS playlist.");
+      }
+
+      const permission = {
+        origins: [`${mediaUrl.origin}/*`]
+      };
+
+      if (!await chrome.permissions.contains(permission)) {
+        throw new Error("Permission for this media origin is required.");
+      }
+
+      await ensureOffscreenDocument();
+
+      const result = await chrome.runtime.sendMessage({
+        action: "PROCESS_HLS",
+        url: mediaUrl.href
+      });
+
+      if (!result?.ok) {
+        throw new Error(result?.error || "Could not process HLS playlist.");
+      }
+
+      const newId = await chrome.downloads.download({
+        url: result.blobUrl,
+        filename: info.filename || result.filename || "video-stream.ts",
+        saveAs: true
+      });
+
+      await saveTrackedId(newId);
+
+      const updatedStored = await chrome.storage.local.get(DOWNLOAD_RETRY_KEY);
+      const updatedRetryInfo = updatedStored[DOWNLOAD_RETRY_KEY] || {};
+
+      updatedRetryInfo[newId] = {
+        ...info
+      };
+
+      await chrome.storage.local.set({
+        [DOWNLOAD_RETRY_KEY]: updatedRetryInfo
+      });
+
+      // Release the newly generated Blob URL after Chrome has had time to consume it.
+      setTimeout(() => {
+        chrome.runtime.sendMessage({
+          action: "RELEASE_HLS_BLOB",
+          blobUrl: result.blobUrl
+        }).catch(() => {});
+      }, 120000);
+
+      return;
+    }
+
+}
 
     if (message.action === "PAUSE_DOWNLOAD") {
       if (item.state !== "in_progress" || item.paused) {

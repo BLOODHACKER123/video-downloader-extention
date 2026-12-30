@@ -162,7 +162,6 @@ async function scanVideos() {
     }
 
     const videos = response?.videos || [];
-
     countElement.textContent = String(videos.length);
 
     if (videos.length === 0) {
@@ -221,8 +220,6 @@ function createVideoCard(video, pageUrl) {
     return card;
   }
 
-  // Keep the YouTube restriction in the popup.
-  // background.js also enforces it independently.
   if (isYouTubeHost(pageHost) || isYouTubeHost(mediaHost)) {
     button.textContent = "YouTube downloads are not supported";
     button.disabled = true;
@@ -297,9 +294,10 @@ async function loadDownloads() {
       action: "GET_DOWNLOADS"
     });
 
-    currentDownloads = response.downloads || [];
+    currentDownloads = Array.isArray(response.downloads)
+      ? response.downloads
+      : [];
 
-    // Badge shows the number of managed downloads.
     downloadBadge.textContent = String(currentDownloads.length);
 
     renderDownloads();
@@ -349,7 +347,6 @@ function createDownloadCard(item) {
   const name = document.createElement("div");
   name.className = "download-title";
 
-  // Chrome supplies a local path; display only the filename.
   name.textContent = item.filename
     ? item.filename.split(/[\\/]/).pop()
     : "Video download";
@@ -372,7 +369,7 @@ function createDownloadCard(item) {
 
   card.appendChild(size);
 
-  // Progress bar for active downloads.
+  // Progress bar.
   if (item.state === "in_progress") {
     const progressTrack = document.createElement("div");
     progressTrack.className = "progress-track";
@@ -387,7 +384,6 @@ function createDownloadCard(item) {
         `${item.progress}% downloaded`
       );
     } else {
-      // Unknown total size: show an indeterminate visual indicator.
       progressBar.classList.add("indeterminate");
       progressBar.style.width = "35%";
     }
@@ -413,6 +409,7 @@ function createDownloadCard(item) {
   }
 
   const timestamp = item.endTime || item.startTime;
+
   if (timestamp) {
     const date = document.createElement("div");
     date.className = "download-meta";
@@ -420,33 +417,32 @@ function createDownloadCard(item) {
     card.appendChild(date);
   }
 
+  // Action buttons.
   const actions = document.createElement("div");
   actions.className = "download-actions";
 
   if (item.state === "in_progress") {
-
-    
-      if (item.paused) {
-        actions.appendChild(
-          createButton("Resume", "download-action", async () => {
-            await performDownloadAction(
-              item.id,
-              "RESUME_DOWNLOAD",
-              "Resuming download..."
-            );
-          })
-        );
-      } else {
-        actions.appendChild(
-          createButton("Pause", "download-action", async () => {
-            await performDownloadAction(
-              item.id,
-              "PAUSE_DOWNLOAD",
-              "Pausing download..."
-            );
-          })
-        );
-      }
+    if (item.paused) {
+      actions.appendChild(
+        createButton("Resume", "download-action", async () => {
+          await performDownloadAction(
+            item.id,
+            "RESUME_DOWNLOAD",
+            "Resuming download..."
+          );
+        })
+      );
+    } else {
+      actions.appendChild(
+        createButton("Pause", "download-action", async () => {
+          await performDownloadAction(
+            item.id,
+            "PAUSE_DOWNLOAD",
+            "Pausing download..."
+          );
+        })
+      );
+    }
 
     actions.appendChild(
       createButton("Cancel", "download-action", async () => {
@@ -460,30 +456,37 @@ function createDownloadCard(item) {
   }
 
   if (item.state === "complete") {
+    actions.appendChild(
+      createButton("Open file", "download-action", () => {
+        try {
+          chrome.downloads.open(item.id);
+          downloadStatus.textContent = "Opening downloaded file...";
+        } catch (error) {
+          console.error("Could not open download:", error);
+          downloadStatus.textContent =
+            error.message || "Could not open the downloaded file.";
+        }
+      })
+    );
 
-actions.appendChild(
-  createButton("Open file", "download-action", () => {
-    try {
-      // Open the completed local download directly.
-      chrome.downloads.open(item.id);
+    actions.appendChild(
+      createButton("Show in folder", "download-action", async () => {
+        await performDownloadAction(item.id, "SHOW_DOWNLOAD");
+      })
+    );
+  }
 
-      downloadStatus.textContent = "Opening downloaded file...";
-    } catch (error) {
-      console.error("Could not open download:", error);
-
-      downloadStatus.textContent =
-        error.message || "Could not open the downloaded file.";
-    }
-  })
-);
-
-
-  actions.appendChild(
-    createButton("Show in folder", "download-action", async () => {
-      await performDownloadAction(item.id, "SHOW_DOWNLOAD");
-    })
-  );
-}
+  if (item.state === "interrupted") {
+    actions.appendChild(
+      createButton("Retry", "download-action", async () => {
+        await performDownloadAction(
+          item.id,
+          "RETRY_DOWNLOAD",
+          "Retrying download..."
+        );
+      })
+    );
+  }
 
   if (actions.childElementCount > 0) {
     card.appendChild(actions);
@@ -499,6 +502,7 @@ function getStateLabel(item) {
 
   if (item.state === "complete") return "Completed";
   if (item.state === "interrupted") return "Failed";
+
   return item.state || "Unknown";
 }
 
@@ -535,7 +539,6 @@ filterButtons.forEach(button => {
 
 chrome.runtime.onMessage.addListener(message => {
   if (message.action === "DOWNLOADS_UPDATED") {
-    // The background already supplies a complete snapshot.
     if (Array.isArray(message.downloads)) {
       currentDownloads = message.downloads;
       downloadBadge.textContent = String(currentDownloads.length);
@@ -552,5 +555,5 @@ chrome.runtime.onMessage.addListener(message => {
   }
 });
 
-// Load the initial manager state so the badge is correct.
+// Load initial download history.
 loadDownloads();

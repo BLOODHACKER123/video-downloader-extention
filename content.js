@@ -26,7 +26,7 @@
         format: "Blob / player media",
         streaming: true,
         downloadable: false,
-        reason: "This player URL is not a standalone video file."
+        reason: "Temporary browser media URL. Checking available stream resources."
       };
     }
 
@@ -37,8 +37,8 @@
       return {
         format: "HLS stream",
         streaming: true,
-        downloadable: false,
-        reason: "Streaming support is not enabled yet."
+        downloadable: true,
+        reason: "HLS processing is available for authorized, unencrypted streams."
       };
     }
 
@@ -50,7 +50,7 @@
         format: "DASH stream",
         streaming: true,
         downloadable: false,
-        reason: "Streaming support is not enabled yet."
+        reason: "DASH detection is available; downloading is not implemented yet."
       };
     }
 
@@ -138,6 +138,7 @@
       }
     }
 
+    // 1. Inspect HTML video elements.
     document.querySelectorAll("video").forEach((video, index) => {
       const label = `Video ${index + 1}`;
       const duration = video.duration;
@@ -156,7 +157,7 @@
         duration
       );
 
-      video.querySelectorAll("source").forEach((source) => {
+      video.querySelectorAll("source").forEach(source => {
         add(
           source.src,
           label,
@@ -166,7 +167,8 @@
       });
     });
 
-    document.querySelectorAll("a[href]").forEach((link) => {
+    // 2. Inspect ordinary links to video resources.
+    document.querySelectorAll("a[href]").forEach(link => {
       add(
         link.href,
         link.textContent.trim() || "Linked media",
@@ -174,10 +176,29 @@
       );
     });
 
+    // 3. Inspect resources observed by the browser.
+    // This can reveal dynamically loaded HLS and DASH playlists.
+    try {
+      const resources = performance.getEntriesByType("resource");
+
+      resources.forEach(resource => {
+        add(
+          resource.name,
+          "Detected stream resource",
+          ""
+        );
+      });
+    } catch (error) {
+      console.warn(
+        "Could not inspect browser resource entries:",
+        error
+      );
+    }
+
     return Array.from(found.values());
   }
 
-  // Refresh our cached results when the page adds or changes media.
+  // Refresh cached results when page content changes.
   let scanTimer;
 
   const observer = new MutationObserver(() => {
@@ -186,7 +207,7 @@
     scanTimer = setTimeout(() => {
       media.clear();
 
-      scanVideos().forEach((item) => {
+      scanVideos().forEach(item => {
         media.set(item.url, item);
       });
     }, 250);
@@ -199,12 +220,16 @@
     attributeFilter: ["src", "type"]
   });
 
+  // Respond to popup scan requests.
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.action === "SCAN_VIDEOS") {
       const results = scanVideos();
 
       media.clear();
-      results.forEach((item) => media.set(item.url, item));
+
+      results.forEach(item => {
+        media.set(item.url, item);
+      });
 
       sendResponse({
         videos: Array.from(media.values())
