@@ -167,27 +167,62 @@
       });
     });
 
-    // 2. Inspect ordinary links to video resources.
-    document.querySelectorAll("a[href]").forEach(link => {
-      add(
-        link.href,
-        link.textContent.trim() || "Linked media",
-        link.type || ""
-      );
-    });
+// 2. Inspect only links with explicit video file extensions.
+document.querySelectorAll("a[href]").forEach(link => {
+  const url = link.href;
+
+  let pathname;
+
+  try {
+    pathname = new URL(url).pathname.toLowerCase();
+  } catch {
+    return;
+  }
+
+  const supportedVideoFile =
+    /\.(mp4|m4v|webm|mov|ogv)$/.test(pathname);
+
+  const supportedHlsFile =
+    /\.m3u8$/.test(pathname);
+
+  if (!supportedVideoFile && !supportedHlsFile) {
+    return;
+  }
+
+  add(
+    url,
+    link.textContent.trim() || "Linked media",
+    link.type || ""
+  );
+});
 
     // 3. Inspect resources observed by the browser.
     // This can reveal dynamically loaded HLS and DASH playlists.
     try {
       const resources = performance.getEntriesByType("resource");
 
-      resources.forEach(resource => {
-        add(
-          resource.name,
-          "Detected stream resource",
-          ""
-        );
-      });
+     resources.forEach(resource => {
+  let pathname;
+
+  try {
+    pathname = new URL(resource.name).pathname.toLowerCase();
+  } catch {
+    return;
+  }
+
+  const supportedResource =
+    /\.(mp4|m4v|webm|mov|ogv|m3u8|mpd)$/.test(pathname);
+
+  if (!supportedResource) {
+    return;
+  }
+
+  add(
+    resource.name,
+    "Detected media resource",
+    ""
+  );
+});
     } catch (error) {
       console.warn(
         "Could not inspect browser resource entries:",
